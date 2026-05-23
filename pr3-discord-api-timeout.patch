@@ -1,0 +1,85 @@
+From 19bb3d53782f734a6f0cea2916960e8138b0dc2d Mon Sep 17 00:00:00 2001
+From: AuroraBrain666 <akangx@pm.me>
+Date: Sat, 23 May 2026 09:08:27 -0400
+Subject: [PATCH] fix(discord): add configurable REST API timeout via
+ channels.discord.apiTimeoutMs
+
+Adds `apiTimeoutMs` to the Discord channel config schema (max 120000ms).
+Threads it through to RequestClient where the REST timeout was previously
+hardcoded at 15s. Default remains 15000ms for backward compatibility.
+
+Root cause: Large guild operations (ban lists, channel enumeration) and
+rate-limited endpoints can exceed the 15s default, causing premature
+AbortError failures during normal operation.
+
+Config usage:
+```json
+{
+  "channels": {
+    "discord": {
+      "apiTimeoutMs": 20000
+    }
+  }
+}
+```
+
+Files:
+- src/config/types.discord.ts: add apiTimeoutMs type
+- src/config/zod-schema.providers-core.ts: add apiTimeoutMs to schema
+- extensions/discord/src/client.ts: thread config to RequestClient
+
+Ref: OpenClaw v2026.5.18 (50a2481) runtime analysis
+---
+ extensions/discord/src/client.ts        | 7 ++++++-
+ src/config/types.discord.ts             | 2 ++
+ src/config/zod-schema.providers-core.ts | 1 +
+ 3 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/extensions/discord/src/client.ts b/extensions/discord/src/client.ts
+index ff66e0cac8..0b0da3f60b 100644
+--- a/extensions/discord/src/client.ts
++++ b/extensions/discord/src/client.ts
+@@ -81,9 +81,14 @@ function resolveRest(
+     return rest;
+   }
+   const resolvedProxyFetch = proxyFetch ?? resolveDiscordProxyFetchForAccount(account, cfg);
++  const apiTimeoutMs = account.config.apiTimeoutMs;
+   return createDiscordRequestClient(
+     token,
+-    resolvedProxyFetch ? { fetch: resolvedProxyFetch } : undefined,
++    resolvedProxyFetch
++      ? { fetch: resolvedProxyFetch, ...(apiTimeoutMs != null ? { timeout: apiTimeoutMs } : {}) }
++      : apiTimeoutMs != null
++        ? { timeout: apiTimeoutMs }
++        : undefined,
+   );
+ }
+ 
+diff --git a/src/config/types.discord.ts b/src/config/types.discord.ts
+index 6b3fc657b2..a7c27960e4 100644
+--- a/src/config/types.discord.ts
++++ b/src/config/types.discord.ts
+@@ -328,6 +328,8 @@ export type DiscordAccountConfig = {
+   gatewayReadyTimeoutMs?: number;
+   /** Runtime reconnect wait for the gateway READY event before force-stopping the lifecycle. Default: 30000. */
+   gatewayRuntimeReadyTimeoutMs?: number;
++  /** Timeout for Discord REST API calls in milliseconds. Default: 15000. Max: 120000. */
++  apiTimeoutMs?: number;
+   /** Allow bot-authored messages to trigger replies (default: false). Set "mentions" to gate on mentions. */
+   allowBots?: boolean | "mentions";
+   /**
+diff --git a/src/config/zod-schema.providers-core.ts b/src/config/zod-schema.providers-core.ts
+index 44e9d17be3..0d392aed0e 100644
+--- a/src/config/zod-schema.providers-core.ts
++++ b/src/config/zod-schema.providers-core.ts
+@@ -638,6 +638,7 @@ export const DiscordAccountSchema = z
+     gatewayInfoTimeoutMs: z.number().int().positive().max(120_000).optional(),
+     gatewayReadyTimeoutMs: z.number().int().positive().max(120_000).optional(),
+     gatewayRuntimeReadyTimeoutMs: z.number().int().positive().max(120_000).optional(),
++    apiTimeoutMs: z.number().int().positive().max(120_000).optional(),
+     allowBots: z.union([z.boolean(), z.literal("mentions")]).optional(),
+     botLoopProtection: BotLoopProtectionSchema.optional(),
+     dangerouslyAllowNameMatching: z.boolean().optional(),
+-- 
+2.43.0
+

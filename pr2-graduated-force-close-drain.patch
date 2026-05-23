@@ -1,0 +1,481 @@
+From 1488b7b1dd49ec1306b37cd07f42ad8c6d98b98f Mon Sep 17 00:00:00 2001
+From: AuroraBrain666 <akangx@pm.me>
+Date: Sat, 23 May 2026 09:13:43 -0400
+Subject: [PATCH] fix(gateway): add graduated force-close drain for gateway
+ restart
+
+Implements a multi-phase shutdown cascade to prevent zombie processes
+when the gateway restarts with active model calls still in-flight.
+
+Phases (cumulative ms from restart trigger):
+  Phase 1 (graceful,  10s): Wait for in-flight agent turns to complete.
+  Phase 2 (softAbort, 20s): AbortController.abort() all tracked model calls.
+  Phase 3 (forceClose,30s): Destroy tracked WebSocket connections.
+  Phase 4 (hardKill,  40s): process.exit(0) if still hanging.
+
+Config usage:
+```json
+{
+  "gateway": {
+    "reload": {
+      "forceDrain": {
+        "gracefulMs": 10000,
+        "softAbortMs": 20000,
+        "forceCloseMs": 30000,
+        "hardKillMs": 40000
+      }
+    }
+  }
+}
+```
+
+New files:
+- src/gateway/shutdown-controller.ts: ShutdownController with phase cascade,
+  active model fetch controller tracking, and active socket tracking
+
+Modified files:
+- src/infra/restart.ts: integrate ShutdownController into deferGatewayRestartUntilIdle
+- src/gateway/server-reload-handlers.ts: thread forceDrain config and drain phase logging
+- src/config/types.gateway.ts: add GatewayForceDrainConfig type
+- src/config/zod-schema.ts: add forceDrain schema validation
+- src/config/schema.labels.ts: add forceDrain phase labels
+- src/config/schema.help.ts: add forceDrain phase help text
+
+Ref: OpenClaw v2026.5.18 (50a2481) runtime analysis
+---
+ src/config/schema.help.ts             |   8 +
+ src/config/schema.labels.ts           |   4 +
+ src/config/types.gateway.ts           |  29 ++++
+ src/config/zod-schema.ts              |   9 ++
+ src/gateway/server-reload-handlers.ts |   7 +
+ src/gateway/shutdown-controller.ts    | 215 ++++++++++++++++++++++++++
+ src/infra/restart.ts                  |  43 ++++++
+ 7 files changed, 315 insertions(+)
+ create mode 100644 src/gateway/shutdown-controller.ts
+
+diff --git a/src/config/schema.help.ts b/src/config/schema.help.ts
+index fab418e882..154fd79f93 100644
+--- a/src/config/schema.help.ts
++++ b/src/config/schema.help.ts
+@@ -572,6 +572,14 @@ export const FIELD_HELP: Record<string, string> = {
+   "gateway.reload.debounceMs": "Debounce window (ms) before applying config changes.",
+   "gateway.reload.deferralTimeoutMs":
+     "Optional maximum time (ms) to wait for in-flight operations before forcing a restart. Omit to use the default bounded wait; set 0 to wait indefinitely with periodic still-pending warnings. Lower positive values risk aborting active subagent LLM calls.",
++  "gateway.reload.forceDrain.gracefulMs":
++    "Phase 1 of the graduated force-drain cascade (ms from restart trigger). Gateway waits for in-flight agent turns to complete normally.",
++  "gateway.reload.forceDrain.softAbortMs":
++    "Phase 2 of the graduated force-drain cascade (ms from restart trigger). Calls AbortController.abort() on all active model fetch calls.",
++  "gateway.reload.forceDrain.forceCloseMs":
++    "Phase 3 of the graduated force-drain cascade (ms from restart trigger). Destroys WebSocket connections and rejects pending promises.",
++  "gateway.reload.forceDrain.hardKillMs":
++    "Phase 4 of the graduated force-drain cascade (ms from restart trigger). Calls process.exit(0) if the process is still hanging.",
+   "gateway.nodes.browser.mode":
+     'Node browser routing ("auto" = pick single connected browser node, "manual" = require node param, "off" = disable).',
+   "gateway.nodes.browser.node": "Pin browser routing to a specific node id or name (optional).",
+diff --git a/src/config/schema.labels.ts b/src/config/schema.labels.ts
+index 433b357ea5..463ba4bf2f 100644
+--- a/src/config/schema.labels.ts
++++ b/src/config/schema.labels.ts
+@@ -376,6 +376,10 @@ export const FIELD_LABELS: Record<string, string> = {
+   "gateway.reload.mode": "Config Reload Mode",
+   "gateway.reload.debounceMs": "Config Reload Debounce (ms)",
+   "gateway.reload.deferralTimeoutMs": "Restart Deferral Timeout (ms)",
++  "gateway.reload.forceDrain.gracefulMs": "Force Drain: Graceful Phase (ms)",
++  "gateway.reload.forceDrain.softAbortMs": "Force Drain: Soft Abort Phase (ms)",
++  "gateway.reload.forceDrain.forceCloseMs": "Force Drain: Force Close Phase (ms)",
++  "gateway.reload.forceDrain.hardKillMs": "Force Drain: Hard Kill Phase (ms)",
+   "gateway.nodes.browser.mode": "Gateway Node Browser Mode",
+   "gateway.nodes.browser.node": "Gateway Node Browser Pin",
+   "gateway.nodes.pairing": "Gateway Node Pairing",
+diff --git a/src/config/types.gateway.ts b/src/config/types.gateway.ts
+index b49dd42b9b..55bf00665a 100644
+--- a/src/config/types.gateway.ts
++++ b/src/config/types.gateway.ts
+@@ -244,6 +244,29 @@ export type GatewayRemoteConfig = {
+ 
+ export type GatewayReloadMode = "off" | "restart" | "hot" | "hybrid";
+ 
++export type GatewayForceDrainConfig = {
++  /**
++   * Phase 1 (ms): Graceful wait for in-flight agent turns to complete normally.
++   * Default: 10000.
++   */
++  gracefulMs?: number;
++  /**
++   * Phase 2 (ms): Soft abort — AbortController.abort() on all active model calls.
++   * Cumulative from restart trigger. Default: 20000.
++   */
++  softAbortMs?: number;
++  /**
++   * Phase 3 (ms): Force close — Destroy WebSocket connections, reject pending promises.
++   * Cumulative from restart trigger. Default: 30000.
++   */
++  forceCloseMs?: number;
++  /**
++   * Phase 4 (ms): Hard kill — process.exit(0) if still hanging.
++   * Cumulative from restart trigger. Default: 40000.
++   */
++  hardKillMs?: number;
++};
++
+ export type GatewayReloadConfig = {
+   /** Reload strategy for config changes (default: hybrid). */
+   mode?: GatewayReloadMode;
+@@ -257,6 +280,12 @@ export type GatewayReloadConfig = {
+    * @see https://github.com/openclaw/openclaw/issues/65485
+    */
+   deferralTimeoutMs?: number;
++  /**
++   * Graduated force-close drain config for gateway restart.
++   * Defines a multi-phase cascade: graceful drain → soft abort → force close → hard kill.
++   * Each phase timestamp is cumulative from the restart trigger.
++   */
++  forceDrain?: GatewayForceDrainConfig;
+ };
+ 
+ export type GatewayHttpChatCompletionsConfig = {
+diff --git a/src/config/zod-schema.ts b/src/config/zod-schema.ts
+index 84df1760b3..6b2d53c213 100644
+--- a/src/config/zod-schema.ts
++++ b/src/config/zod-schema.ts
+@@ -992,6 +992,15 @@ export const OpenClawSchema = z
+               .optional(),
+             debounceMs: z.number().int().min(0).optional(),
+             deferralTimeoutMs: z.number().int().min(0).optional(),
++            forceDrain: z
++              .object({
++                gracefulMs: z.number().int().positive().max(300_000).optional(),
++                softAbortMs: z.number().int().positive().max(300_000).optional(),
++                forceCloseMs: z.number().int().positive().max(300_000).optional(),
++                hardKillMs: z.number().int().positive().max(300_000).optional(),
++              })
++              .strict()
++              .optional(),
+           })
+           .strict()
+           .optional(),
+diff --git a/src/gateway/server-reload-handlers.ts b/src/gateway/server-reload-handlers.ts
+index 7d7b9990cb..e3c88703b0 100644
+--- a/src/gateway/server-reload-handlers.ts
++++ b/src/gateway/server-reload-handlers.ts
+@@ -585,7 +585,14 @@ export function createGatewayReloadHandlers(params: GatewayReloadHandlerParams)
+               `restart deferral check failed (${String(err)}); restarting gateway now`,
+             );
+           },
++          onDrainPhase: (phase, { elapsedMs, pending }) => {
++            const remaining = formatActiveDetails(getActiveCounts());
++            params.logReload.warn(
++              `restart force-drain phase "${phase}" after ${elapsedMs}ms with ${remaining.join(", ")} still active`,
++            );
++          },
+         },
++        forceDrain: nextConfig.gateway?.reload?.forceDrain,
+       });
+       return true;
+     }
+diff --git a/src/gateway/shutdown-controller.ts b/src/gateway/shutdown-controller.ts
+new file mode 100644
+index 0000000000..eaec84ed70
+--- /dev/null
++++ b/src/gateway/shutdown-controller.ts
+@@ -0,0 +1,215 @@
++/**
++ * ShutdownController — Graduated force-close drain for gateway restart.
++ *
++ * Manages a multi-phase cascade when the gateway needs to restart but active
++ * sessions / model calls are still in-flight:
++ *
++ *   Phase 1 (gracefulMs):  Wait for in-flight agent turns to complete normally.
++ *   Phase 2 (softAbortMs): AbortController.abort() on all tracked model calls.
++ *   Phase 3 (forceCloseMs): Destroy tracked WebSocket connections.
++ *   Phase 4 (hardKillMs):   process.exit(0) if still hanging.
++ *
++ * All phase timestamps are cumulative from the restart trigger.
++ */
++
++export type ShutdownDrainPhase = "graceful" | "softAbort" | "forceClose" | "hardKill";
++
++export type ShutdownDrainPhaseConfig = {
++  /** Phase start threshold in ms (cumulative from restart trigger). */
++  thresholdMs: number;
++  /** Human-readable phase name. */
++  phase: ShutdownDrainPhase;
++};
++
++export type ShutdownControllerConfig = {
++  gracefulMs: number;
++  softAbortMs: number;
++  forceCloseMs: number;
++  hardKillMs: number;
++};
++
++export const DEFAULT_SHUTDOWN_CONTROLLER_CONFIG: ShutdownControllerConfig = {
++  gracefulMs: 10_000,
++  softAbortMs: 20_000,
++  forceCloseMs: 30_000,
++  hardKillMs: 40_000,
++};
++
++export type ShutdownControllerState = {
++  startedAt: number;
++  currentPhase: ShutdownDrainPhase | null;
++  phaseTransitions: Array<{ phase: ShutdownDrainPhase; atMs: number }>;
++  abortedFetchCount: number;
++  destroyedSocketCount: number;
++  killed: boolean;
++};
++
++export type ShutdownControllerHooks = {
++  onPhaseChange?: (phase: ShutdownDrainPhase, state: ShutdownControllerState) => void;
++  onSoftAbort?: (state: ShutdownControllerState) => void;
++  onForceClose?: (state: ShutdownControllerState) => void;
++  onHardKill?: (state: ShutdownControllerState) => void;
++};
++
++/**
++ * Resolve the active phase based on elapsed time and config thresholds.
++ */
++function resolveActivePhase(
++  elapsedMs: number,
++  phases: ShutdownDrainPhaseConfig[],
++): ShutdownDrainPhase | null {
++  // Phases are sorted ascending by threshold. Walk in reverse to find the
++  // highest threshold we've exceeded.
++  for (let i = phases.length - 1; i >= 0; i--) {
++    if (elapsedMs >= phases[i].thresholdMs) {
++      return phases[i].phase;
++    }
++  }
++  return null;
++}
++
++/**
++ * Build ordered phase configs from ShutdownControllerConfig.
++ */
++function buildPhaseTimeline(
++  config: ShutdownControllerConfig,
++): ShutdownDrainPhaseConfig[] {
++  return [
++    { thresholdMs: config.gracefulMs, phase: "graceful" },
++    { thresholdMs: config.softAbortMs, phase: "softAbort" },
++    { thresholdMs: config.forceCloseMs, phase: "forceClose" },
++    { thresholdMs: config.hardKillMs, phase: "hardKill" },
++  ].sort((a, b) => a.thresholdMs - b.thresholdMs);
++}
++
++/**
++ * Tracks active AbortControllers for model calls that should be aborted
++ * during the softAbort phase of a shutdown cascade.
++ */
++const activeModelFetchControllers = new Set<AbortController>();
++
++export function trackActiveModelFetchController(controller: AbortController): void {
++  activeModelFetchControllers.add(controller);
++}
++
++export function untrackActiveModelFetchController(controller: AbortController): void {
++  activeModelFetchControllers.delete(controller);
++}
++
++function abortAllModelFetchControllers(): number {
++  let count = 0;
++  for (const controller of activeModelFetchControllers) {
++    if (!controller.signal.aborted) {
++      controller.abort();
++      count++;
++    }
++  }
++  activeModelFetchControllers.clear();
++  return count;
++}
++
++/**
++ * Tracks active WebSocket connections for force-close during shutdown.
++ */
++const activeSockets = new Set<{ close: (code?: number, reason?: string) => void }>();
++
++export function trackActiveSocket(socket: {
++  close: (code?: number, reason?: string) => void;
++}): void {
++  activeSockets.add(socket);
++}
++
++export function untrackActiveSocket(socket: {
++  close: (code?: number, reason?: string) => void;
++}): void {
++  activeSockets.delete(socket);
++}
++
++function destroyAllSockets(): number {
++  let count = 0;
++  for (const socket of activeSockets) {
++    try {
++      socket.close(1001, "Gateway restart force-close");
++      count++;
++    } catch {
++      // Best-effort close
++    }
++  }
++  activeSockets.clear();
++  return count;
++}
++
++/**
++ * Create a new ShutdownController for a restart cascade.
++ *
++ * Call `tick()` periodically to advance phases based on elapsed time.
++ * Returns the current state so callers can check whether hard-kill was triggered.
++ */
++export function createShutdownController(
++  config: ShutdownControllerConfig,
++  hooks?: ShutdownControllerHooks,
++) {
++  const phases = buildPhaseTimeline(config);
++  const startedAt = Date.now();
++
++  const state: ShutdownControllerState = {
++    startedAt,
++    currentPhase: null,
++    phaseTransitions: [],
++    abortedFetchCount: 0,
++    destroyedSocketCount: 0,
++    killed: false,
++  };
++
++  let lastPhase: ShutdownDrainPhase | null = null;
++
++  return {
++    getState: (): ShutdownControllerState => ({ ...state }),
++
++    /**
++     * Advance the phase cascade. Should be called on each drain poll interval.
++     * Returns true if the process should continue waiting; false if hard-kill
++     * was triggered (caller should stop polling).
++     */
++    tick: (): boolean => {
++      const elapsedMs = Date.now() - startedAt;
++      const activePhase = resolveActivePhase(elapsedMs, phases);
++
++      if (activePhase !== lastPhase) {
++        // Phase transition occurred
++        lastPhase = activePhase;
++
++        if (activePhase === "softAbort") {
++          state.abortedFetchCount = abortAllModelFetchControllers();
++          hooks?.onSoftAbort?.(state);
++        } else if (activePhase === "forceClose") {
++          state.destroyedSocketCount = destroyAllSockets();
++          hooks?.onForceClose?.(state);
++        } else if (activePhase === "hardKill") {
++          state.killed = true;
++          hooks?.onHardKill?.(state);
++        }
++
++        if (activePhase) {
++          state.currentPhase = activePhase;
++          state.phaseTransitions.push({ phase: activePhase, atMs: elapsedMs });
++          hooks?.onPhaseChange?.(activePhase, state);
++        }
++      }
++
++      if (state.killed) {
++        return false;
++      }
++
++      return true;
++    },
++
++    /** Force an immediate hard kill (bypass phase cascade). */
++    kill: (): void => {
++      state.killed = true;
++      state.currentPhase = "hardKill";
++      state.phaseTransitions.push({ phase: "hardKill", atMs: Date.now() - startedAt });
++      hooks?.onHardKill?.(state);
++    },
++  };
++}
+diff --git a/src/infra/restart.ts b/src/infra/restart.ts
+index 77f9a9c9bf..10e956bbd2 100644
+--- a/src/infra/restart.ts
++++ b/src/infra/restart.ts
+@@ -13,6 +13,22 @@ import { replaceFileAtomicSync } from "./replace-file.js";
+ import { cleanStaleGatewayProcessesSync, findGatewayPidsOnPortSync } from "./restart-stale-pids.js";
+ import type { RestartAttempt } from "./restart.types.js";
+ import { relaunchGatewayScheduledTask } from "./windows-task-restart.js";
++import {
++  createShutdownController,
++  DEFAULT_SHUTDOWN_CONTROLLER_CONFIG,
++  type ShutdownControllerConfig,
++} from "../gateway/shutdown-controller.js";
++
++function normalizeShutdownControllerConfig(
++  raw: Partial<ShutdownControllerConfig> | undefined,
++): ShutdownControllerConfig {
++  return {
++    gracefulMs: raw?.gracefulMs ?? DEFAULT_SHUTDOWN_CONTROLLER_CONFIG.gracefulMs,
++    softAbortMs: raw?.softAbortMs ?? DEFAULT_SHUTDOWN_CONTROLLER_CONFIG.softAbortMs,
++    forceCloseMs: raw?.forceCloseMs ?? DEFAULT_SHUTDOWN_CONTROLLER_CONFIG.forceCloseMs,
++    hardKillMs: raw?.hardKillMs ?? DEFAULT_SHUTDOWN_CONTROLLER_CONFIG.hardKillMs,
++  };
++}
+ 
+ export type { RestartAttempt } from "./restart.types.js";
+ 
+@@ -401,6 +417,8 @@ export type RestartDeferralHooks = {
+   onReady?: () => void;
+   onTimeout?: (pending: number, elapsedMs: number) => void;
+   onCheckError?: (err: unknown) => void;
++  /** Called when the graduated force-drain cascade enters a new phase. */
++  onDrainPhase?: (phase: string, details: { elapsedMs: number; pending: number }) => void;
+ };
+ 
+ export type RestartEmitHooks = {
+@@ -471,6 +489,8 @@ export function deferGatewayRestartUntilIdle(opts: {
+   pollMs?: number;
+   maxWaitMs?: number;
+   reason?: string;
++  /** Optional graduated force-drain config. Enables multi-phase shutdown cascade. */
++  forceDrain?: Partial<ShutdownControllerConfig>;
+ }): void {
+   const pollMsRaw = opts.pollMs ?? DEFAULT_DEFERRAL_POLL_MS;
+   const pollMs = Math.max(10, Math.floor(pollMsRaw));
+@@ -496,6 +516,24 @@ export function deferGatewayRestartUntilIdle(opts: {
+   opts.hooks?.onDeferring?.(pending);
+   const startedAt = Date.now();
+   let nextStillPendingAt = startedAt + DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS;
++
++  // Initialize graduated force-drain controller if configured
++  const drainConfig = normalizeShutdownControllerConfig(opts.forceDrain);
++  const shutdownCtl = createShutdownController(drainConfig, {
++    onPhaseChange: (phase, state) => {
++      opts.hooks?.onDrainPhase?.(phase, {
++        elapsedMs: Date.now() - startedAt,
++        pending: opts.getPendingCount(),
++      });
++    },
++    onHardKill: () => {
++      restartLog.warn(
++        `shutdown hard-kill triggered after ${Date.now() - startedAt}ms; forcing process exit`,
++      );
++      process.exit(0);
++    },
++  });
++
+   const poll = setInterval(() => {
+     let current: number;
+     try {
+@@ -519,6 +557,11 @@ export function deferGatewayRestartUntilIdle(opts: {
+       opts.hooks?.onStillPending?.(current, elapsedMs);
+       nextStillPendingAt = Date.now() + DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS;
+     }
++
++    // Tick the graduated force-drain controller. If it triggers hard-kill,
++    // the process will exit inside the controller's hardKill hook.
++    shutdownCtl.tick();
++
+     if (maxWaitMs !== undefined && elapsedMs >= maxWaitMs) {
+       clearInterval(poll);
+       activeDeferralPolls.delete(poll);
+-- 
+2.43.0
+

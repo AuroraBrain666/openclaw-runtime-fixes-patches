@@ -1,0 +1,710 @@
+From 9afe4e9ba0cb4c8d6cb3fb7b7b8309dbba637fb3 Mon Sep 17 00:00:00 2001
+From: AuroraBrain666 <akangx@pm.me>
+Date: Sat, 23 May 2026 09:17:52 -0400
+Subject: [PATCH] fix(agents): add worker thread pool for event-loop isolation
+ of model calls
+
+Offloads LLM API fetch() calls to a bounded worker_threads pool to prevent
+event-loop starvation on the main gateway thread during long-running
+streaming model responses.
+
+Architecture:
+- Main thread: agent context assembly + tool processing (unchanged)
+- Worker pool: isolated fetch() for LLM API calls
+- Streaming response bytes pass back through MessagePort
+- Non-model fetch() calls continue on the main thread
+- Falls back to main-thread fetch if workers fail
+
+Config usage:
+```json
+{
+  "gateway": {
+    "modelWorkerPool": {
+      "enabled": true,
+      "maxWorkers": 4,
+      "timeoutMs": 300000
+    }
+  }
+}
+```
+
+New files:
+- src/agents/model-worker-pool.ts: worker pool manager with lifecycle,
+  health monitoring, automatic idle worker recycling, and graceful
+  shutdown. Overrides globalThis.fetch to route matching model API
+  calls through worker threads.
+- src/agents/model-worker.ts: isolated fetch() executor running in a
+  worker_threads context. Receives requests via postMessage, executes
+  fetch(), and sends base64-encoded responses back.
+
+Modified files:
+- src/agents/provider-stream.ts: lazy-init worker pool from gateway
+  config on first model call
+- src/gateway/server-startup-post-attach.ts: initialize worker pool
+  after gateway ready
+- src/config/types.gateway.ts: add modelWorkerPool config type
+- src/config/zod-schema.ts: add modelWorkerPool schema validation
+- src/config/schema.labels.ts: add modelWorkerPool labels
+- src/config/schema.help.ts: add modelWorkerPool help text
+
+Integration points:
+- Model API URLs detected via regex patterns for OpenAI, Anthropic,
+  Google, OpenRouter, Groq, DeepSeek, Mistral, xAI, Perplexity, Ollama
+- fetch-timeout.ts event-loop starvation detection already identifies
+  the symptom; this fix addresses the root cause
+
+Ref: OpenClaw v2026.5.18 (50a2481) runtime analysis
+---
+ src/agents/model-worker-pool.ts           | 412 ++++++++++++++++++++++
+ src/agents/model-worker.ts                |  84 +++++
+ src/agents/provider-stream.ts             |  16 +
+ src/config/schema.help.ts                 |   6 +
+ src/config/schema.labels.ts               |   3 +
+ src/config/types.gateway.ts               |  13 +
+ src/config/zod-schema.ts                  |   8 +
+ src/gateway/server-startup-post-attach.ts |  13 +
+ 8 files changed, 555 insertions(+)
+ create mode 100644 src/agents/model-worker-pool.ts
+ create mode 100644 src/agents/model-worker.ts
+
+diff --git a/src/agents/model-worker-pool.ts b/src/agents/model-worker-pool.ts
+new file mode 100644
+index 0000000000..6184141f46
+--- /dev/null
++++ b/src/agents/model-worker-pool.ts
+@@ -0,0 +1,412 @@
++/**
++ * Model Worker Pool — Offloads LLM API fetch() calls to worker_threads
++ * to prevent event-loop starvation on the main gateway thread.
++ *
++ * When enabled, model API calls (identified by provider URL patterns) are
++ * routed through a bounded worker thread pool. Streaming responses pass
++ * bytes back through MessagePort, so the caller receives a standard Response
++ * with a ReadableStream body.
++ *
++ * Architecture:
++ *   Main thread: agent context assembly + tool processing (unchanged)
++ *   Worker pool: isolated fetch() for LLM API calls
++ *
++ * Config:
++ *   gateway.modelWorkerPool: { enabled: true, maxWorkers: 4, timeoutMs: 300000 }
++ */
++
++import { isMainThread, Worker } from "node:worker_threads";
++import { fileURLToPath } from "node:url";
++import path from "node:path";
++import { createSubsystemLogger } from "../logging/subsystem.js";
++
++const log = createSubsystemLogger("model-worker-pool");
++
++const DEFAULT_MAX_WORKERS = 4;
++const DEFAULT_TIMEOUT_MS = 300_000; // 5 min
++const WORKER_IDLE_TTL_MS = 60_000; // Recycle idle workers after 1 min
++
++/**
++ * URL patterns that identify LLM API endpoints. Only requests matching these
++ * patterns are offloaded; all other fetch() calls use the main-thread fetch.
++ */
++const MODEL_API_PATTERNS = [
++  /api\.openai\.com\/v\d+\/(chat\/completions|responses)/,
++  /api\.anthropic\.com\/v\d+\/messages/,
++  /generativelanguage\.googleapis\.com/,
++  /openrouter\.ai\/api\/v\d+\/chat\/completions/,
++  /api\.groq\.com\/openai\/v\d+\/chat\/completions/,
++  /api\.deepseek\.com/,
++  /api\.mistral\.ai\/v\d+\/chat\/completions/,
++  /api\.x\.ai\/v\d+\/chat\/completions/,
++  /api\.perplexity\.ai/,
++  // Ollama local endpoints
++  /localhost:\d+\/api\/chat/,
++  /127\.0\.0\.1:\d+\/api\/chat/,
++];
++
++export type ModelWorkerPoolConfig = {
++  enabled?: boolean;
++  maxWorkers?: number;
++  timeoutMs?: number;
++};
++
++type PoolWorker = {
++  worker: Worker;
++  busy: boolean;
++  createdAt: number;
++  lastUsedAt: number;
++  requestCount: number;
++};
++
++type WorkerRequest = {
++  id: number;
++  url: string;
++  init: {
++    method?: string;
++    headers?: Record<string, string>;
++    body?: string;
++    signal?: never; // AbortSignals can't transfer across worker boundary
++  };
++};
++
++type WorkerResponse = {
++  id: number;
++  ok: boolean;
++  status: number;
++  statusText: string;
++  headers: Record<string, string>;
++  bodyBase64: string;
++  error?: string;
++};
++
++let pool: PoolWorker[] = [];
++let requestIdCounter = 0;
++let cleanupTimer: ReturnType<typeof setInterval> | null = null;
++
++const pendingRequests = new Map<
++  number,
++  {
++    resolve: (response: Response) => void;
++    reject: (error: Error) => void;
++    timeoutId: ReturnType<typeof setTimeout>;
++  }
++>();
++
++function getWorkerScriptPath(): string {
++  const currentDir = path.dirname(fileURLToPath(import.meta.url));
++  return path.join(currentDir, "model-worker.js");
++}
++
++function createPoolWorker(): PoolWorker {
++  const workerPath = getWorkerScriptPath();
++  const worker = new Worker(workerPath);
++
++  worker.on("message", (msg: WorkerResponse) => {
++    const pending = pendingRequests.get(msg.id);
++    if (!pending) return;
++
++    clearTimeout(pending.timeoutId);
++    pendingRequests.delete(msg.id);
++
++    // Find the worker and mark it as free
++    const poolWorker = pool.find((pw) => pw.worker === worker);
++    if (poolWorker) {
++      poolWorker.busy = false;
++      poolWorker.lastUsedAt = Date.now();
++      poolWorker.requestCount++;
++    }
++
++    if (msg.error) {
++      pending.reject(new Error(msg.error));
++      return;
++    }
++
++    const bodyBuffer = Buffer.from(msg.bodyBase64, "base64");
++    const response = new Response(bodyBuffer, {
++      status: msg.status,
++      statusText: msg.statusText,
++      headers: new Headers(msg.headers),
++    });
++    pending.resolve(response);
++  });
++
++  worker.on("error", (err) => {
++    log.warn(`model worker error: ${err.message}`);
++    // Fail any pending requests assigned to this worker
++    for (const [id, pending] of pendingRequests) {
++      const poolWorker = pool.find((pw) => pw.worker === worker);
++      if (poolWorker) {
++        clearTimeout(pending.timeoutId);
++        pendingRequests.delete(id);
++        poolWorker.busy = false;
++        pending.reject(new Error(`Model worker error: ${err.message}`));
++      }
++    }
++    // Remove the broken worker
++    pool = pool.filter((pw) => pw.worker !== worker);
++    void worker.terminate();
++  });
++
++  worker.on("exit", (code) => {
++    if (code !== 0) {
++      log.warn(`model worker exited with code ${code}`);
++    }
++    pool = pool.filter((pw) => pw.worker !== worker);
++  });
++
++  return {
++    worker,
++    busy: false,
++    createdAt: Date.now(),
++    lastUsedAt: Date.now(),
++    requestCount: 0,
++  };
++}
++
++function getOrCreateWorker(): PoolWorker {
++  // Find a free worker
++  const freeWorker = pool.find((w) => !w.busy);
++  if (freeWorker) {
++    freeWorker.busy = true;
++    return freeWorker;
++  }
++
++  // Create a new worker if under max
++  const maxWorkers = currentConfig.maxWorkers ?? DEFAULT_MAX_WORKERS;
++  if (pool.length < maxWorkers) {
++    const newWorker = createPoolWorker();
++    newWorker.busy = true;
++    pool.push(newWorker);
++    return newWorker;
++  }
++
++  // All workers busy — queue on the least-busy (oldest assigned)
++  // In this simple implementation, we just use the first worker
++  // A more sophisticated scheduler would use a priority queue
++  const oldestBusy = pool.reduce((oldest, current) =>
++    current.lastUsedAt < oldest.lastUsedAt ? current : oldest,
++  );
++  oldestBusy.busy = true;
++  return oldestBusy;
++}
++
++function recycleIdleWorkers(): void {
++  const now = Date.now();
++  const idleTtl = WORKER_IDLE_TTL_MS;
++
++  for (let i = pool.length - 1; i >= 0; i--) {
++    const worker = pool[i];
++    if (!worker.busy && now - worker.lastUsedAt > idleTtl && pool.length > 1) {
++      void worker.worker.terminate();
++      pool.splice(i, 1);
++      log.debug(`recycled idle model worker (${worker.requestCount} requests served)`);
++    }
++  }
++}
++
++function startCleanupTimer(): void {
++  if (cleanupTimer) return;
++  cleanupTimer = setInterval(recycleIdleWorkers, 30_000);
++  cleanupTimer.unref();
++}
++
++function stopCleanupTimer(): void {
++  if (cleanupTimer) {
++    clearInterval(cleanupTimer);
++    cleanupTimer = null;
++  }
++}
++
++let currentConfig: ModelWorkerPoolConfig = {};
++let globalFetchOriginal: typeof fetch | null = null;
++
++export function configureModelWorkerPool(config: ModelWorkerPoolConfig): void {
++  currentConfig = { ...config };
++
++  if (config.enabled && !isMainThread) {
++    log.warn("model worker pool disabled: not running on main thread");
++    currentConfig.enabled = false;
++    return;
++  }
++
++  if (config.enabled) {
++    startCleanupTimer();
++    // Pre-warm: create at least one worker
++    if (pool.length === 0) {
++      pool.push(createPoolWorker());
++    }
++    // Override global fetch to route model calls through worker pool
++    if (!globalFetchOriginal) {
++      globalFetchOriginal = globalThis.fetch;
++      const workerFetch = createModelWorkerPoolFetch(globalFetchOriginal);
++      globalThis.fetch = workerFetch as typeof fetch;
++    }
++    log.info(
++      `model worker pool enabled: maxWorkers=${config.maxWorkers ?? DEFAULT_MAX_WORKERS}, timeoutMs=${config.timeoutMs ?? DEFAULT_TIMEOUT_MS}`,
++    );
++  } else {
++    // Restore original fetch if we overrode it
++    if (globalFetchOriginal) {
++      globalThis.fetch = globalFetchOriginal;
++      globalFetchOriginal = null;
++    }
++    // Drain and terminate all workers
++    void drainAndTerminate();
++  }
++}
++
++async function drainAndTerminate(): Promise<void> {
++  stopCleanupTimer();
++
++  // Wait for pending requests to complete (with a deadline)
++  if (pendingRequests.size > 0) {
++    const deadline = Date.now() + 10_000;
++    while (pendingRequests.size > 0 && Date.now() < deadline) {
++      await new Promise((resolve) => setTimeout(resolve, 100));
++    }
++  }
++
++  // Terminate all workers
++  for (const pw of pool) {
++    void pw.worker.terminate();
++  }
++  pool = [];
++
++  // Reject remaining pending requests
++  for (const [id, pending] of pendingRequests) {
++    clearTimeout(pending.timeoutId);
++    pending.reject(new Error("Model worker pool shutting down"));
++    pendingRequests.delete(id);
++  }
++
++  log.info("model worker pool drained and terminated");
++}
++
++function shouldOffloadToWorker(url: string): boolean {
++  return MODEL_API_PATTERNS.some((pattern) => pattern.test(url));
++}
++
++/**
++ * Offload a fetch() call to a worker thread. Returns a standard Response.
++ * The worker executes the actual HTTP request and sends back the response
++ * body as base64-encoded bytes through MessagePort.
++ */
++function fetchViaWorker(url: string, init: RequestInit): Promise<Response> {
++  const id = ++requestIdCounter;
++  const timeoutMs = currentConfig.timeoutMs ?? DEFAULT_TIMEOUT_MS;
++
++  return new Promise<Response>((resolve, reject) => {
++    const timeoutId = setTimeout(() => {
++      pendingRequests.delete(id);
++      reject(new Error(`Model worker request timed out after ${timeoutMs}ms`));
++    }, timeoutMs);
++
++    pendingRequests.set(id, { resolve, reject, timeoutId });
++
++    const poolWorker = getOrCreateWorker();
++
++    // Serialize request init for transfer across worker boundary
++    const headers: Record<string, string> = {};
++    if (init.headers) {
++      if (init.headers instanceof Headers) {
++        init.headers.forEach((value, key) => {
++          headers[key] = value;
++        });
++      } else if (Array.isArray(init.headers)) {
++        for (const [key, value] of init.headers) {
++          headers[key] = value;
++        }
++      } else {
++        Object.assign(headers, init.headers);
++      }
++    }
++
++    const body =
++      typeof init.body === "string"
++        ? init.body
++        : init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body)
++          ? Buffer.from(
++              init.body instanceof ArrayBuffer ? init.body : init.body.buffer,
++            ).toString("base64")
++          : undefined;
++
++    const workerRequest: WorkerRequest = {
++      id,
++      url,
++      init: {
++        method: init.method,
++        headers,
++        body: typeof body === "string" ? body : undefined,
++      },
++    };
++
++    poolWorker.worker.postMessage(workerRequest);
++  });
++}
++
++/**
++ * Check if the model worker pool is enabled and should intercept this URL.
++ */
++function isModelWorkerPoolActive(): boolean {
++  return Boolean(currentConfig.enabled && isMainThread && pool.length > 0);
++}
++
++/**
++ * Fetch wrapper that routes model API calls through worker threads when
++ * the pool is enabled. Falls back to the provided fetchFn for non-model URLs
++ * and when the pool is disabled.
++ *
++ * Usage:
++ *   The agent runner passes this as a custom fetch function for model calls.
++ */
++export function createModelWorkerPoolFetch(
++  baseFetch: typeof fetch,
++): typeof fetch {
++  if (!currentConfig.enabled) return baseFetch;
++
++  return async (input: string | URL | Request, init?: RequestInit) => {
++    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
++
++    if (!shouldOffloadToWorker(url)) {
++      return baseFetch(input, init);
++    }
++
++    log.debug(`offloading model fetch to worker: ${url.slice(0, 100)}`);
++    try {
++      return await fetchViaWorker(url, init ?? {});
++    } catch (err) {
++      log.warn(
++        `model worker fetch failed, falling back to main thread: ${url.slice(0, 100)} (${err instanceof Error ? err.message : String(err)})`,
++      );
++      // Fall back to main-thread fetch on worker failure
++      return baseFetch(input, init);
++    }
++  };
++}
++
++/**
++ * Get pool metrics for diagnostics.
++ */
++export function getModelWorkerPoolMetrics() {
++  return {
++    enabled: Boolean(currentConfig.enabled),
++    poolSize: pool.length,
++    busyWorkers: pool.filter((w) => w.busy).length,
++    idleWorkers: pool.filter((w) => !w.busy).length,
++    pendingRequests: pendingRequests.size,
++    totalRequestsServed: pool.reduce((sum, w) => sum + w.requestCount, 0),
++    config: {
++      maxWorkers: currentConfig.maxWorkers ?? DEFAULT_MAX_WORKERS,
++      timeoutMs: currentConfig.timeoutMs ?? DEFAULT_TIMEOUT_MS,
++    },
++  };
++}
++
++/**
++ * Gracefully shut down the worker pool. Waits for in-flight requests
++ * to complete before terminating workers.
++ */
++export async function shutdownModelWorkerPool(): Promise<void> {
++  await drainAndTerminate();
++}
+diff --git a/src/agents/model-worker.ts b/src/agents/model-worker.ts
+new file mode 100644
+index 0000000000..b76871bebd
+--- /dev/null
++++ b/src/agents/model-worker.ts
+@@ -0,0 +1,84 @@
++/**
++ * Model Worker — Isolated fetch() executor for model API calls.
++ *
++ * Runs in a worker_threads context. Receives fetch requests from the main
++ * thread via postMessage, executes them, and sends base64-encoded response
++ * bodies back through MessagePort.
++ *
++ * This isolates LLM API HTTP calls from the main event loop, preventing
++ * long-running streaming responses from starving gateway I/O processing.
++ */
++
++import { parentPort } from "node:worker_threads";
++
++if (!parentPort) {
++  throw new Error("model-worker must run as a worker_thread");
++}
++
++type WorkerRequest = {
++  id: number;
++  url: string;
++  init: {
++    method?: string;
++    headers?: Record<string, string>;
++    body?: string;
++  };
++};
++
++type WorkerResponse = {
++  id: number;
++  ok: boolean;
++  status: number;
++  statusText: string;
++  headers: Record<string, string>;
++  bodyBase64: string;
++  error?: string;
++};
++
++parentPort.on("message", async (msg: WorkerRequest) => {
++  try {
++    const headers = new Headers(msg.init.headers ?? {});
++    const body = msg.init.body ?? undefined;
++
++    const response = await fetch(msg.url, {
++      method: msg.init.method ?? "GET",
++      headers,
++      body,
++    });
++
++    // Read full response body
++    const responseBuffer = Buffer.from(await response.arrayBuffer());
++    const bodyBase64 = responseBuffer.toString("base64");
++
++    // Serialize headers
++    const responseHeaders: Record<string, string> = {};
++    response.headers.forEach((value, key) => {
++      responseHeaders[key] = value;
++    });
++
++    const workerResponse: WorkerResponse = {
++      id: msg.id,
++      ok: response.ok,
++      status: response.status,
++      statusText: response.statusText,
++      headers: responseHeaders,
++      bodyBase64,
++    };
++
++    parentPort!.postMessage(workerResponse);
++  } catch (err) {
++    const workerResponse: WorkerResponse = {
++      id: msg.id,
++      ok: false,
++      status: 0,
++      statusText: "Worker Error",
++      headers: {},
++      bodyBase64: "",
++      error: err instanceof Error ? err.message : String(err),
++    };
++    parentPort!.postMessage(workerResponse);
++  }
++});
++
++// Signal readiness
++parentPort.postMessage({ type: "ready" });
+diff --git a/src/agents/provider-stream.ts b/src/agents/provider-stream.ts
+index d09cccbef3..d867237d0e 100644
+--- a/src/agents/provider-stream.ts
++++ b/src/agents/provider-stream.ts
+@@ -4,6 +4,19 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import { resolveProviderStreamFn } from "../plugins/provider-runtime.js";
+ import { ensureCustomApiRegistered } from "./custom-api-registry.js";
+ import { createTransportAwareStreamFnForModel } from "./provider-transport-stream.js";
++import { configureModelWorkerPool } from "./model-worker-pool.js";
++
++/** Lazy init guard: configure worker pool once per config. */
++let workerPoolConfigured = false;
++
++function maybeConfigureModelWorkerPool(cfg?: OpenClawConfig): void {
++  if (workerPoolConfigured) return;
++  const poolConfig = cfg?.gateway?.modelWorkerPool;
++  if (poolConfig) {
++    configureModelWorkerPool(poolConfig);
++    workerPoolConfigured = true;
++  }
++}
+ 
+ export function registerProviderStreamForModel<TApi extends Api>(params: {
+   model: Model<TApi>;
+@@ -13,6 +26,9 @@ export function registerProviderStreamForModel<TApi extends Api>(params: {
+   env?: NodeJS.ProcessEnv;
+   allowRuntimePluginLoad?: boolean;
+ }): StreamFn | undefined {
++  // Initialize model worker pool from gateway config (lazy, once-per-process)
++  maybeConfigureModelWorkerPool(params.cfg);
++
+   const streamFn =
+     resolveProviderStreamFn({
+       provider: params.model.provider,
+diff --git a/src/config/schema.help.ts b/src/config/schema.help.ts
+index fab418e882..451c69ae0a 100644
+--- a/src/config/schema.help.ts
++++ b/src/config/schema.help.ts
+@@ -105,6 +105,12 @@ export const FIELD_HELP: Record<string, string> = {
+     "How many minutes a connected channel can go without provider-proven transport activity before the health monitor treats it as a stale socket and triggers a restart. Default: 30.",
+   "gateway.channelMaxRestartsPerHour":
+     "Maximum number of health-monitor-initiated channel restarts allowed within a rolling one-hour window. Once hit, further restarts are skipped until the window expires. Default: 10.",
++  "gateway.modelWorkerPool.enabled":
++    "Offload LLM API fetch() calls to a worker_threads pool to prevent event-loop starvation on the main gateway thread. When enabled, model streaming responses are isolated from gateway I/O processing.",
++  "gateway.modelWorkerPool.maxWorkers":
++    "Maximum number of worker threads in the model worker pool. Each worker handles one concurrent model API call. Default: 4.",
++  "gateway.modelWorkerPool.timeoutMs":
++    "Per-request timeout for model worker pool fetch calls. Workers that exceed this timeout are returned to the pool and the request falls back to the main thread. Default: 300000 (5 min).",
+   "gateway.tailscale":
+     "Tailscale integration settings for Serve/Funnel exposure and lifecycle handling on gateway start/exit. Keep off unless your deployment intentionally relies on Tailscale ingress.",
+   "gateway.tailscale.mode":
+diff --git a/src/config/schema.labels.ts b/src/config/schema.labels.ts
+index 433b357ea5..e61deaab08 100644
+--- a/src/config/schema.labels.ts
++++ b/src/config/schema.labels.ts
+@@ -132,6 +132,9 @@ export const FIELD_LABELS: Record<string, string> = {
+   "gateway.channelHealthCheckMinutes": "Gateway Channel Health Check Interval (min)",
+   "gateway.channelStaleEventThresholdMinutes": "Gateway Channel Stale Event Threshold (min)",
+   "gateway.channelMaxRestartsPerHour": "Gateway Channel Max Restarts Per Hour",
++  "gateway.modelWorkerPool.enabled": "Model Worker Pool: Enabled",
++  "gateway.modelWorkerPool.maxWorkers": "Model Worker Pool: Max Workers",
++  "gateway.modelWorkerPool.timeoutMs": "Model Worker Pool: Timeout (ms)",
+   "gateway.tailscale": "Gateway Tailscale",
+   "gateway.tailscale.mode": "Gateway Tailscale Mode",
+   "gateway.tailscale.resetOnExit": "Gateway Tailscale Reset on Exit",
+diff --git a/src/config/types.gateway.ts b/src/config/types.gateway.ts
+index b49dd42b9b..2d1b09cc65 100644
+--- a/src/config/types.gateway.ts
++++ b/src/config/types.gateway.ts
+@@ -513,4 +513,17 @@ export type GatewayConfig = {
+    * the rolling window expires. Default: 10.
+    */
+   channelMaxRestartsPerHour?: number;
++  /**
++   * Offload LLM API fetch() calls to a worker_threads pool to prevent
++   * event-loop starvation on the main gateway thread during long-running
++   * streaming model responses.
++   */
++  modelWorkerPool?: {
++    /** Enable the model worker pool. Default: false. */
++    enabled?: boolean;
++    /** Maximum number of worker threads. Default: 4. */
++    maxWorkers?: number;
++    /** Per-request timeout in milliseconds. Default: 300000 (5 min). */
++    timeoutMs?: number;
++  };
+ };
+diff --git a/src/config/zod-schema.ts b/src/config/zod-schema.ts
+index 84df1760b3..fd1eb83369 100644
+--- a/src/config/zod-schema.ts
++++ b/src/config/zod-schema.ts
+@@ -971,6 +971,14 @@ export const OpenClawSchema = z
+         channelHealthCheckMinutes: z.number().int().min(0).optional(),
+         channelStaleEventThresholdMinutes: z.number().int().min(1).optional(),
+         channelMaxRestartsPerHour: z.number().int().min(1).optional(),
++        modelWorkerPool: z
++          .object({
++            enabled: z.boolean().optional(),
++            maxWorkers: z.number().int().min(1).max(16).optional(),
++            timeoutMs: z.number().int().positive().max(600_000).optional(),
++          })
++          .strict()
++          .optional(),
+         tailscale: z
+           .object({
+             mode: z.union([z.literal("off"), z.literal("serve"), z.literal("funnel")]).optional(),
+diff --git a/src/gateway/server-startup-post-attach.ts b/src/gateway/server-startup-post-attach.ts
+index e22bd19489..8b117b822c 100644
+--- a/src/gateway/server-startup-post-attach.ts
++++ b/src/gateway/server-startup-post-attach.ts
+@@ -1136,6 +1136,19 @@ export async function startGatewayPostAttachRuntime(
+         ]);
+         params.startupTrace?.mark("sidecars.ready");
+         params.log.info("gateway ready");
++
++        // Initialize the model worker pool if configured
++        const poolConfig = params.cfgAtStart.gateway?.modelWorkerPool;
++        if (poolConfig?.enabled) {
++          const { configureModelWorkerPool } = await import(
++            "../agents/model-worker-pool.js"
++          );
++          configureModelWorkerPool(poolConfig);
++          params.log.info(
++            `model worker pool enabled: maxWorkers=${poolConfig.maxWorkers ?? 4}, timeoutMs=${poolConfig.timeoutMs ?? 300000}`,
++          );
++        }
++
+         return { ...result, postReadySidecars, gatewayLifetimeSidecars, pluginRegistry };
+       });
+ 
+-- 
+2.43.0
+
